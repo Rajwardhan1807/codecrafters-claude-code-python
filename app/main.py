@@ -1,5 +1,6 @@
 import argparse
 import os
+import json
 import sys
 
 from openai import OpenAI
@@ -53,6 +54,12 @@ def main():
 
     # TODO: Uncomment the following line to pass the first stage
     print(chat.choices[0].message.content)
+
+    for tc in chat.choices[0].message.tool_calls or []:
+        args = json.loads(tc.function.arguments)
+        if tc.function.name == "Read":
+            with open(args["file_path"]) as f:
+                print(f.read())
 
 
 if __name__ == "__main__":
