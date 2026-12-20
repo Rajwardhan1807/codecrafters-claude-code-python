@@ -22,12 +22,47 @@ READ_TOOL = {
     },
 }
 
+WRITE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "Write",
+        "description": "Write content to a file",
+        "parameters": {
+            "type": "object",
+            "required": ["file_path", "content"],
+            "properties": {
+                "file_path": {
+                    "type": "string",
+                    "description": "The path of the file to write to",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "The content to write to the file",
+                },
+            },
+        },
+    },
+}
+
+TOOLS = [READ_TOOL, WRITE_TOOL]
+
 
 def execute_tool(name: str, arguments: dict) -> str:
     if name == "Read":
         file_path = arguments["file_path"]
         with open(file_path, "r", encoding="utf-8") as f:
             return f.read()
+
+    if name == "Write":
+        file_path = arguments["file_path"]
+        content = arguments["content"]
+        parent = os.path.dirname(file_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(file_path, "w", encoding="utf-8") as f:
+            f.write(content)
+        return f"Wrote {len(content)} bytes to {file_path}"
+
     raise ValueError(f"Unknown tool: {name}")
 
 
@@ -77,7 +112,7 @@ def main() -> int:
         response = client.chat.completions.create(
             model=model,
             messages=messages,
-            tools=[READ_TOOL],
+            tools=TOOLS,
         )
 
         if not response.choices:
