@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import subprocess
 import sys
 from openai import OpenAI
 
@@ -44,7 +45,25 @@ WRITE_TOOL = {
     },
 }
 
-TOOLS = [READ_TOOL, WRITE_TOOL]
+BASH_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "Bash",
+        "description": "Execute a shell command",
+        "parameters": {
+            "type": "object",
+            "required": ["command"],
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "The command to execute",
+                }
+            },
+        },
+    },
+}
+
+TOOLS = [READ_TOOL, WRITE_TOOL, BASH_TOOL]
 
 
 def execute_tool(name: str, arguments: dict) -> str:
@@ -62,6 +81,25 @@ def execute_tool(name: str, arguments: dict) -> str:
         with open(file_path, "w", encoding="utf-8") as f:
             f.write(content)
         return f"Wrote {len(content)} bytes to {file_path}"
+
+    if name == "Bash":
+        command = arguments["command"]
+        try:
+            completed = subprocess.run(
+                command,
+                shell=True,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired as exc:
+            return f"Command timed out after {exc.timeout}s"
+
+        combined = (completed.stdout or "") + (completed.stderr or "")
+        if completed.returncode != 0:
+            prefix = f"Exit code {completed.returncode}"
+            return f"{prefix}\n{combined}".strip()
+        return combined
 
     raise ValueError(f"Unknown tool: {name}")
 
