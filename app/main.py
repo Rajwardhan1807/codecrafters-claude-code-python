@@ -23,6 +23,35 @@ READ_TOOL = {
 }
 
 
+def execute_tool(name: str, arguments: dict) -> str:
+    if name == "Read":
+        file_path = arguments["file_path"]
+        with open(file_path, "r", encoding="utf-8") as f:
+            return f.read()
+    raise ValueError(f"Unknown tool: {name}")
+
+
+def serialize_assistant_message(message) -> dict:
+    tool_calls = getattr(message, "tool_calls", None) or []
+    entry = {
+        "role": "assistant",
+        "content": message.content,
+    }
+    if tool_calls:
+        entry["tool_calls"] = [
+            {
+                "id": call.id,
+                "type": "function",
+                "function": {
+                    "name": call.function.name,
+                    "arguments": call.function.arguments,
+                },
+            }
+            for call in tool_calls
+        ]
+    return entry
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--prompt", required=True)
@@ -42,36 +71,47 @@ def main() -> int:
     client = OpenAI(**client_kwargs)
     model = os.environ.get("MODEL_NAME", "anthropic/claude-haiku-4.5")
 
-    response = client.chat.completions.create(
-        model=model,
-        messages=[{"role": "user", "content": args.prompt}],
-        tools=[READ_TOOL],
-    )
+    messages = [{"role": "user", "content": args.prompt}]
 
-    if not response.choices:
-        return 0
+    while True:
+        response = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            tools=[READ_TOOL],
+        )
 
-    message = response.choices[0].message
-    tool_calls = getattr(message, "tool_calls", None) or []
+        if not response.choices:
+            return 0
 
-    if tool_calls:
-        call = tool_calls[0]
-        fn_name = call.function.name
-        raw_args = call.function.arguments or "{}"
-        params = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+        choice = response.choices[0]
+        message = choice.message
+        tool_calls = getattr(message, "tool_calls", None) or []
 
-        if fn_name == "Read":
-            file_path = params["file_path"]
-            with open(file_path, "r", encoding="utf-8") as f:
-                sys.stdout.write(f.read())
-            sys.stdout.flush()
-        return 0
+        messages.append(serialize_assistant_message(message))
 
-    if message.content is not None:
-        sys.stdout.write(message.content)
-        sys.stdout.flush()
+        if not tool_calls or choice.finish_reason == "stop":
+            if message.content is not None:
+                sys.stdout.write(message.content)
+                sys.stdout.flush()
+            return 0
 
-    return 0
+        for call in tool_calls:
+            fn_name = call.function.name
+            raw_args = call.function.arguments or "{}"
+            params = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+
+            try:
+                result = execute_tool(fn_name, params)
+            except Exception as exc:
+                result = f"Error executing {fn_name}: {exc}"
+
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": result,
+                }
+            )
 
 
 if __name__ == "__main__":
