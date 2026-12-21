@@ -1,5 +1,5 @@
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import inspect
 import json
 import os
@@ -153,6 +153,27 @@ class SkillEntry:
     folder: Path
     body: str
     context: str = ""
+
+
+@dataclass
+class DiagnosticItem:
+    rel_path: str
+    line_1: int
+    char_1: int
+    message: str
+    severity: int | None = None
+
+    def key(self) -> tuple[str, int, int, str, int | None]:
+        return (self.rel_path, self.line_1, self.char_1, self.message, self.severity)
+
+
+@dataclass
+class LSPState:
+    client: object | None = None
+    document_versions: dict[str, int] = field(default_factory=dict)
+    notification_cursor: int = 0
+    current_diagnostics: dict[str, list[DiagnosticItem]] = field(default_factory=dict)
+    shown_diagnostics: dict[str, list[DiagnosticItem]] = field(default_factory=dict)
 
 
 def _unquote(value: str) -> str:
@@ -466,15 +487,10 @@ def _extract_locations(result) -> list[tuple[str, int, int]]:
     return locations
 
 
-def _ensure_document_open(
-    abs_path: Path,
-    uri: str,
-    lsp_client: object,
-    document_versions: dict[str, int],
-) -> None:
-    if uri in document_versions:
+def _ensure_document_open(abs_path: Path, uri: str, lsp_state: LSPState) -> None:
+    if lsp_state.client is None or uri in lsp_state.document_versions:
         return
-    language_id = _resolve_language_id(abs_path, lsp_client) or "python"
+    language_id = _resolve_language_id(abs_path, lsp_state.client) or "python"
     text = abs_path.read_text(encoding="utf-8")
     did_open_payload = {
         "method": "textDocument/didOpen",
@@ -487,24 +503,19 @@ def _ensure_document_open(
             }
         },
     }
-    _lsp_call(lsp_client, "notify", did_open_payload)
-    document_versions[uri] = 1
+    _lsp_call(lsp_state.client, "notify", did_open_payload)
+    lsp_state.document_versions[uri] = 1
 
 
-def _sync_document_after_write(
-    abs_path: Path,
-    content: str,
-    lsp_client: object | None,
-    document_versions: dict[str, int],
-) -> None:
-    if lsp_client is None:
+def _sync_document_after_write(abs_path: Path, content: str, lsp_state: LSPState) -> None:
+    if lsp_state.client is None:
         return
-    language_id = _resolve_language_id(abs_path, lsp_client)
+    language_id = _resolve_language_id(abs_path, lsp_state.client)
     if language_id is None:
         return
 
     uri = abs_path.as_uri()
-    current_version = document_versions.get(uri)
+    current_version = lsp_state.document_versions.get(uri)
     if current_version is None:
         payload = {
             "method": "textDocument/didOpen",
@@ -517,8 +528,8 @@ def _sync_document_after_write(
                 }
             },
         }
-        _lsp_call(lsp_client, "notify", payload)
-        document_versions[uri] = 1
+        _lsp_call(lsp_state.client, "notify", payload)
+        lsp_state.document_versions[uri] = 1
     else:
         next_version = current_version + 1
         payload = {
@@ -531,17 +542,96 @@ def _sync_document_after_write(
                 "contentChanges": [{"text": content}],
             },
         }
-        _lsp_call(lsp_client, "notify", payload)
-        document_versions[uri] = next_version
+        _lsp_call(lsp_state.client, "notify", payload)
+        lsp_state.document_versions[uri] = next_version
 
 
-def execute_lsp(
-    arguments: dict,
-    lsp_client: object | None,
-    document_versions: dict[str, int],
-    cwd: Path,
-) -> str:
-    if lsp_client is None:
+def _poll_new_diagnostics(lsp_state: LSPState, cwd: Path) -> str | None:
+    if lsp_state.client is None:
+        return None
+
+    response = _lsp_call(
+        lsp_state.client,
+        "notifications",
+        {"after": lsp_state.notification_cursor, "timeoutMs": 0},
+    )
+    if not isinstance(response, dict):
+        return None
+
+    if "cursor" in response and response["cursor"] is not None:
+        lsp_state.notification_cursor = int(response["cursor"])
+
+    notifications = response.get("notifications") or []
+    for notif in notifications:
+        if not isinstance(notif, dict):
+            continue
+        if notif.get("method") != "textDocument/publishDiagnostics":
+            continue
+        params = notif.get("params") or {}
+        uri = params.get("uri")
+        if not uri:
+            continue
+
+        version = params.get("version")
+        known_version = lsp_state.document_versions.get(uri)
+        if version is not None and known_version is not None and int(version) != known_version:
+            continue
+
+        rel_path = _to_relative_path(_uri_to_path(uri), cwd)
+        raw_diags = params.get("diagnostics") or []
+        parsed_diags: list[DiagnosticItem] = []
+        for d in raw_diags:
+            if not isinstance(d, dict):
+                continue
+            rng = d.get("range") or {}
+            start = rng.get("start") or {}
+            line_1 = int(start.get("line", 0)) + 1
+            char_1 = int(start.get("character", 0)) + 1
+            message = str(d.get("message", ""))
+            severity = d.get("severity")
+            parsed_diags.append(
+                DiagnosticItem(
+                    rel_path=rel_path,
+                    line_1=line_1,
+                    char_1=char_1,
+                    message=message,
+                    severity=int(severity) if severity is not None else None,
+                )
+            )
+
+        lsp_state.current_diagnostics[uri] = parsed_diags
+
+    new_by_file: dict[str, list[DiagnosticItem]] = {}
+    for uri, current_items in lsp_state.current_diagnostics.items():
+        shown_keys = {item.key() for item in lsp_state.shown_diagnostics.get(uri, [])}
+        new_items = [item for item in current_items if item.key() not in shown_keys]
+        if new_items:
+            new_by_file.setdefault(item_path := current_items[0].rel_path, []).extend(new_items)
+        lsp_state.shown_diagnostics[uri] = list(current_items)
+
+    if not new_by_file:
+        return None
+
+    lines = ["The following new diagnostic issues were detected:"]
+    for rel_path, items in new_by_file.items():
+        lines.append("")
+        lines.append(f"{rel_path}:")
+        for item in items:
+            lines.append(f"  [Line {item.line_1}:{item.char_1}] {item.message}")
+
+    return f"<new-diagnostics>{'\n'.join(lines)}</new-diagnostics>"
+
+
+def _append_diagnostics_to_last_tool_message(messages: list[dict], feedback: str) -> None:
+    for msg in reversed(messages):
+        if msg.get("role") == "tool":
+            existing = msg.get("content") or ""
+            msg["content"] = f"{existing}\n\n{feedback}" if existing else feedback
+            return
+
+
+def execute_lsp(arguments: dict, lsp_state: LSPState, cwd: Path) -> str:
+    if lsp_state.client is None:
         raise RuntimeError("LSP client is not connected")
 
     operation = arguments.get("operation")
@@ -559,7 +649,7 @@ def execute_lsp(
         abs_path = abs_path.resolve()
 
     uri = abs_path.as_uri()
-    _ensure_document_open(abs_path, uri, lsp_client, document_versions)
+    _ensure_document_open(abs_path, uri, lsp_state)
 
     position = {
         "line": max(0, line_1 - 1),
@@ -574,7 +664,7 @@ def execute_lsp(
                 "position": position,
             },
         }
-        raw_result = _lsp_call(lsp_client, "request", def_payload)
+        raw_result = _lsp_call(lsp_state.client, "request", def_payload)
         locations = _extract_locations(raw_result)
         if not locations:
             return "No definition found"
@@ -591,7 +681,7 @@ def execute_lsp(
             "context": {"includeDeclaration": True},
         },
     }
-    raw_result = _lsp_call(lsp_client, "request", ref_payload)
+    raw_result = _lsp_call(lsp_state.client, "request", ref_payload)
     locations = _extract_locations(raw_result)
     if not locations:
         return "No references found"
@@ -624,12 +714,11 @@ def execute_tool(
     tools: list[dict],
     skills_root: Path,
     cwd: Path,
-    lsp_client: object | None,
-    document_versions: dict[str, int],
+    lsp_state: LSPState,
     allow_fork: bool = True,
 ) -> str:
     if name == "LSP":
-        return execute_lsp(arguments, lsp_client, document_versions, cwd)
+        return execute_lsp(arguments, lsp_state, cwd)
 
     if name == "Skill":
         skill_name = str(arguments.get("name", "")).strip()
@@ -650,8 +739,7 @@ def execute_tool(
                 tools=tools,
                 skills_root=skills_root,
                 cwd=cwd,
-                lsp_client=lsp_client,
-                document_versions=document_versions,
+                lsp_state=lsp_state,
                 allow_fork=False,
             )
             return f"Skill {entry.name} ran in a separate context and returned: {answer}"
@@ -683,7 +771,7 @@ def execute_tool(
         with open(abs_path, "w", encoding="utf-8") as f:
             f.write(content)
 
-        _sync_document_after_write(abs_path, content, lsp_client, document_versions)
+        _sync_document_after_write(abs_path, content, lsp_state)
         return f"Wrote {len(content)} bytes to {file_path}"
 
     if name == "Bash":
@@ -714,13 +802,17 @@ def run_agent_loop(
     tools: list[dict],
     skills_root: Path,
     cwd: Path,
-    lsp_client: object | None,
-    document_versions: dict[str, int],
+    lsp_state: LSPState,
     allow_fork: bool = True,
 ) -> str:
     """Run the tool-calling loop over `messages` and return the final text."""
     max_turns = int(os.environ.get("MAX_AGENT_TURNS", "30"))
     for _ in range(max_turns):
+        if any(m.get("role") == "tool" for m in messages):
+            feedback = _poll_new_diagnostics(lsp_state, cwd)
+            if feedback:
+                _append_diagnostics_to_last_tool_message(messages, feedback)
+
         response = client.chat.completions.create(
             model=model,
             messages=messages,
@@ -754,8 +846,7 @@ def run_agent_loop(
                     tools=tools,
                     skills_root=skills_root,
                     cwd=cwd,
-                    lsp_client=lsp_client,
-                    document_versions=document_versions,
+                    lsp_state=lsp_state,
                     allow_fork=allow_fork,
                 )
             except Exception as exc:
@@ -791,10 +882,9 @@ def main() -> int:
     client = OpenAI(**client_kwargs)
     model = os.environ.get("MODEL_NAME", "anthropic/claude-haiku-4.5")
 
-    lsp_client = init_lsp_client()
-    document_versions: dict[str, int] = {}
+    lsp_state = LSPState(client=init_lsp_client())
     active_tools = list(BASE_TOOLS)
-    if lsp_client is not None:
+    if lsp_state.client is not None:
         active_tools.append(LSP_TOOL)
 
     cwd = Path.cwd()
@@ -805,11 +895,13 @@ def main() -> int:
     if skills_prompt:
         messages.append({"role": "system", "content": skills_prompt})
 
-    if lsp_client is not None:
+    if lsp_state.client is not None:
         lsp_note = (
             "LSP tool is available for goToDefinition and findReferences using "
             "1-based line and character positions. Use Write to edit files so "
-            "changes are synchronized with the language server."
+            "changes are synchronized with the language server. Any "
+            "<new-diagnostics> blocks attached to tool results are current "
+            "type/language diagnostics to fix."
         )
         if messages and messages[0]["role"] == "system":
             messages[0]["content"] = f"{messages[0]['content']}\n\n{lsp_note}"
@@ -827,15 +919,14 @@ def main() -> int:
             tools=active_tools,
             skills_root=skills_root,
             cwd=cwd,
-            lsp_client=lsp_client,
-            document_versions=document_versions,
+            lsp_state=lsp_state,
             allow_fork=True,
         )
     except Exception as exc:
         print(str(exc), file=sys.stderr)
         return 1
     finally:
-        close_lsp_client(lsp_client)
+        close_lsp_client(lsp_state.client)
 
     if final_output:
         sys.stdout.write(final_output)
