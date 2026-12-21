@@ -84,24 +84,34 @@ def _unquote(value: str) -> str:
     return value
 
 
-def parse_frontmatter(content: str) -> dict[str, str]:
+def parse_skill_markdown(content: str) -> tuple[dict[str, str], str]:
+    """Return (frontmatter_dict, body_after_closing_fence)."""
     lines = content.splitlines()
     if not lines or lines[0].strip() != "---":
-        return {}
+        return {}, content.strip()
 
     meta: dict[str, str] = {}
-    for line in lines[1:]:
-        stripped = line.strip()
+    closing_idx: int | None = None
+
+    for idx in range(1, len(lines)):
+        stripped = lines[idx].strip()
         if stripped == "---":
+            closing_idx = idx
             break
-        if ":" not in line:
+        if ":" not in lines[idx]:
             continue
-        key, val = line.split(":", 1)
+        key, val = lines[idx].split(":", 1)
         meta[key.strip()] = _unquote(val)
-    return meta
+
+    if closing_idx is None:
+        return meta, ""
+
+    body = "\n".join(lines[closing_idx + 1 :]).strip()
+    return meta, body
 
 
 def load_skills(skills_root: Path) -> list[SkillMeta]:
+    """Scan .claude/skills/* for SKILL.md and return Level 1 metadata."""
     if not skills_root.is_dir():
         return []
 
@@ -111,7 +121,7 @@ def load_skills(skills_root: Path) -> list[SkillMeta]:
         skill_md = skill_dir / "SKILL.md"
         if not skill_md.is_file():
             continue
-        meta = parse_frontmatter(skill_md.read_text(encoding="utf-8"))
+        meta, _ = parse_skill_markdown(skill_md.read_text(encoding="utf-8"))
         name = meta.get("name") or skill_dir.name
         description = meta.get("description", "")
         if name and description:
@@ -120,12 +130,54 @@ def load_skills(skills_root: Path) -> list[SkillMeta]:
 
 
 def build_skills_prompt(skills: list[SkillMeta]) -> str:
+    """Format the Level 1 skills advertisement block."""
     if not skills:
         return ""
     lines = ["You have access to the following skills:", ""]
     for s in skills:
         lines.append(f"- {s.name}: {s.description}")
     return "\n".join(lines)
+
+
+def load_skill_body(skill_name: str, skills_root: Path) -> str | None:
+    """Load only the invoked skill's body (Level 2 progressive disclosure)."""
+    if not skills_root.is_dir():
+        return None
+
+    direct_path = skills_root / skill_name / "SKILL.md"
+    if direct_path.is_file():
+        _, body = parse_skill_markdown(direct_path.read_text(encoding="utf-8"))
+        return body
+
+    for skill_dir in sorted((p for p in skills_root.iterdir() if p.is_dir()), key=lambda p: p.name):
+        skill_md = skill_dir / "SKILL.md"
+        if not skill_md.is_file():
+            continue
+        meta, body = parse_skill_markdown(skill_md.read_text(encoding="utf-8"))
+        if meta.get("name") == skill_name:
+            return body
+
+    return None
+
+
+def resolve_user_prompt(prompt: str, skills_root: Path) -> str:
+    """Resolve /skill_name slash commands to that skill's SKILL.md body."""
+    stripped = prompt.lstrip()
+    if not stripped.startswith("/"):
+        return prompt
+
+    parts = stripped[1:].split(None, 1)
+    if not parts:
+        return prompt
+
+    skill_name = parts[0]
+    remainder = parts[1] if len(parts) > 1 else ""
+
+    body = load_skill_body(skill_name, skills_root)
+    if body is None:
+        return prompt
+
+    return f"{body}\n\n{remainder}".strip() if remainder else body
 
 
 def execute_tool(name: str, arguments: dict) -> str:
@@ -205,11 +257,15 @@ def main() -> int:
     client = OpenAI(**client_kwargs)
     model = os.environ.get("MODEL_NAME", "anthropic/claude-haiku-4.5")
 
+    skills_root = Path.cwd() / ".claude/skills"
     messages: list[dict] = []
-    skills_prompt = build_skills_prompt(load_skills(Path.cwd() / ".claude/skills"))
+
+    skills_prompt = build_skills_prompt(load_skills(skills_root))
     if skills_prompt:
         messages.append({"role": "system", "content": skills_prompt})
-    messages.append({"role": "user", "content": args.prompt})
+
+    user_content = resolve_user_prompt(args.prompt, skills_root)
+    messages.append({"role": "user", "content": user_content})
 
     max_turns = int(os.environ.get("MAX_AGENT_TURNS", "30"))
     for _ in range(max_turns):
@@ -228,7 +284,6 @@ def main() -> int:
 
         messages.append(serialize_assistant_message(message))
 
-        # Execute tool calls first if present; only exit on stop when no tools remain.
         if not tool_calls:
             if message.content is not None:
                 sys.stdout.write(message.content)
