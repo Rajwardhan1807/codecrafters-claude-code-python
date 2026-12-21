@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from openai import OpenAI
@@ -66,6 +67,8 @@ BASH_TOOL = {
 }
 
 TOOLS = [READ_TOOL, WRITE_TOOL, BASH_TOOL]
+
+PLACEHOLDER_RE = re.compile(r"\$ARGUMENTS(?:\[(\d+)\])?|\$(\d+)")
 
 
 @dataclass
@@ -160,8 +163,27 @@ def load_skill_body(skill_name: str, skills_root: Path) -> str | None:
     return None
 
 
+def substitute_placeholders(body: str, raw_args: str) -> str:
+    """Substitute $ARGUMENTS, $ARGUMENTS[n], and $n in a single regex pass."""
+    args = raw_args.split() if raw_args.strip() else []
+
+    def _replace(match: re.Match[str]) -> str:
+        bracket_idx = match.group(1)
+        short_idx = match.group(2)
+
+        if bracket_idx is not None:
+            idx = int(bracket_idx)
+            return args[idx] if idx < len(args) else ""
+        if short_idx is not None:
+            idx = int(short_idx)
+            return args[idx] if idx < len(args) else ""
+        return raw_args
+
+    return PLACEHOLDER_RE.sub(_replace, body)
+
+
 def resolve_user_prompt(prompt: str, skills_root: Path) -> str:
-    """Resolve /skill_name slash commands to that skill's SKILL.md body."""
+    """Resolve /skill_name [args] slash commands and substitute placeholders."""
     stripped = prompt.lstrip()
     if not stripped.startswith("/"):
         return prompt
@@ -177,7 +199,7 @@ def resolve_user_prompt(prompt: str, skills_root: Path) -> str:
     if body is None:
         return prompt
 
-    return f"{body}\n\n{remainder}".strip() if remainder else body
+    return substitute_placeholders(body, remainder)
 
 
 def execute_tool(name: str, arguments: dict) -> str:
