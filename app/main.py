@@ -1,6 +1,8 @@
 import argparse
+from dataclasses import dataclass
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 from openai import OpenAI
@@ -66,6 +68,66 @@ BASH_TOOL = {
 TOOLS = [READ_TOOL, WRITE_TOOL, BASH_TOOL]
 
 
+@dataclass
+class SkillMeta:
+    name: str
+    description: str
+
+
+def _unquote(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and (
+        (value.startswith('"') and value.endswith('"'))
+        or (value.startswith("'") and value.endswith("'"))
+    ):
+        return value[1:-1].strip()
+    return value
+
+
+def parse_frontmatter(content: str) -> dict[str, str]:
+    lines = content.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}
+
+    meta: dict[str, str] = {}
+    for line in lines[1:]:
+        stripped = line.strip()
+        if stripped == "---":
+            break
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        meta[key.strip()] = _unquote(val)
+    return meta
+
+
+def load_skills(skills_root: Path) -> list[SkillMeta]:
+    if not skills_root.is_dir():
+        return []
+
+    skills: list[SkillMeta] = []
+    dirs = sorted((p for p in skills_root.iterdir() if p.is_dir()), key=lambda p: p.name)
+    for skill_dir in dirs:
+        skill_md = skill_dir / "SKILL.md"
+        if not skill_md.is_file():
+            continue
+        meta = parse_frontmatter(skill_md.read_text(encoding="utf-8"))
+        name = meta.get("name") or skill_dir.name
+        description = meta.get("description", "")
+        if name and description:
+            skills.append(SkillMeta(name=name, description=description))
+    return skills
+
+
+def build_skills_prompt(skills: list[SkillMeta]) -> str:
+    if not skills:
+        return ""
+    lines = ["You have access to the following skills:", ""]
+    for s in skills:
+        lines.append(f"- {s.name}: {s.description}")
+    return "\n".join(lines)
+
+
 def execute_tool(name: str, arguments: dict) -> str:
     if name == "Read":
         file_path = arguments["file_path"]
@@ -97,8 +159,7 @@ def execute_tool(name: str, arguments: dict) -> str:
 
         combined = (completed.stdout or "") + (completed.stderr or "")
         if completed.returncode != 0:
-            prefix = f"Exit code {completed.returncode}"
-            return f"{prefix}\n{combined}".strip()
+            return f"Exit code {completed.returncode}\n{combined}".strip()
         return combined
 
     raise ValueError(f"Unknown tool: {name}")
@@ -106,9 +167,9 @@ def execute_tool(name: str, arguments: dict) -> str:
 
 def serialize_assistant_message(message) -> dict:
     tool_calls = getattr(message, "tool_calls", None) or []
-    entry = {
+    entry: dict = {
         "role": "assistant",
-        "content": message.content,
+        "content": message.content if message.content is not None else ("" if tool_calls else None),
     }
     if tool_calls:
         entry["tool_calls"] = [
@@ -117,7 +178,7 @@ def serialize_assistant_message(message) -> dict:
                 "type": "function",
                 "function": {
                     "name": call.function.name,
-                    "arguments": call.function.arguments,
+                    "arguments": call.function.arguments or "{}",
                 },
             }
             for call in tool_calls
@@ -144,9 +205,14 @@ def main() -> int:
     client = OpenAI(**client_kwargs)
     model = os.environ.get("MODEL_NAME", "anthropic/claude-haiku-4.5")
 
-    messages = [{"role": "user", "content": args.prompt}]
+    messages: list[dict] = []
+    skills_prompt = build_skills_prompt(load_skills(Path.cwd() / ".claude/skills"))
+    if skills_prompt:
+        messages.append({"role": "system", "content": skills_prompt})
+    messages.append({"role": "user", "content": args.prompt})
 
-    while True:
+    max_turns = int(os.environ.get("MAX_AGENT_TURNS", "30"))
+    for _ in range(max_turns):
         response = client.chat.completions.create(
             model=model,
             messages=messages,
@@ -162,7 +228,8 @@ def main() -> int:
 
         messages.append(serialize_assistant_message(message))
 
-        if not tool_calls or choice.finish_reason == "stop":
+        # Execute tool calls first if present; only exit on stop when no tools remain.
+        if not tool_calls:
             if message.content is not None:
                 sys.stdout.write(message.content)
                 sys.stdout.flush()
@@ -171,9 +238,10 @@ def main() -> int:
         for call in tool_calls:
             fn_name = call.function.name
             raw_args = call.function.arguments or "{}"
-            params = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-
             try:
+                params = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                if not isinstance(params, dict):
+                    raise ValueError("Tool arguments must be a JSON object")
                 result = execute_tool(fn_name, params)
             except Exception as exc:
                 result = f"Error executing {fn_name}: {exc}"
@@ -185,6 +253,9 @@ def main() -> int:
                     "content": result,
                 }
             )
+
+    print("Reached max agent turns without final response", file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":
