@@ -427,6 +427,16 @@ def _to_relative_path(target_path: Path, cwd: Path) -> str:
         return resolved_target.as_posix()
 
 
+def _resolve_language_id(abs_path: Path, lsp_client: object) -> str | None:
+    ext_map = getattr(lsp_client, "extension_to_language", None)
+    ext = abs_path.suffix.lower()
+    if isinstance(ext_map, dict) and ext_map:
+        return ext_map.get(ext)
+    if ext == ".py":
+        return "python"
+    return None
+
+
 def _parse_location_item(loc) -> tuple[str, int, int] | None:
     if not isinstance(loc, dict):
         return None
@@ -460,13 +470,11 @@ def _ensure_document_open(
     abs_path: Path,
     uri: str,
     lsp_client: object,
-    opened_uris: set[str],
+    document_versions: dict[str, int],
 ) -> None:
-    if uri in opened_uris:
+    if uri in document_versions:
         return
-    ext_map = getattr(lsp_client, "extension_to_language", {}) or {}
-    ext = abs_path.suffix.lower()
-    language_id = ext_map.get(ext, "python" if ext == ".py" else ext.lstrip("."))
+    language_id = _resolve_language_id(abs_path, lsp_client) or "python"
     text = abs_path.read_text(encoding="utf-8")
     did_open_payload = {
         "method": "textDocument/didOpen",
@@ -480,10 +488,59 @@ def _ensure_document_open(
         },
     }
     _lsp_call(lsp_client, "notify", did_open_payload)
-    opened_uris.add(uri)
+    document_versions[uri] = 1
 
 
-def execute_lsp(arguments: dict, lsp_client: object | None, opened_uris: set[str], cwd: Path) -> str:
+def _sync_document_after_write(
+    abs_path: Path,
+    content: str,
+    lsp_client: object | None,
+    document_versions: dict[str, int],
+) -> None:
+    if lsp_client is None:
+        return
+    language_id = _resolve_language_id(abs_path, lsp_client)
+    if language_id is None:
+        return
+
+    uri = abs_path.as_uri()
+    current_version = document_versions.get(uri)
+    if current_version is None:
+        payload = {
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": language_id,
+                    "version": 1,
+                    "text": content,
+                }
+            },
+        }
+        _lsp_call(lsp_client, "notify", payload)
+        document_versions[uri] = 1
+    else:
+        next_version = current_version + 1
+        payload = {
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "version": next_version,
+                },
+                "contentChanges": [{"text": content}],
+            },
+        }
+        _lsp_call(lsp_client, "notify", payload)
+        document_versions[uri] = next_version
+
+
+def execute_lsp(
+    arguments: dict,
+    lsp_client: object | None,
+    document_versions: dict[str, int],
+    cwd: Path,
+) -> str:
     if lsp_client is None:
         raise RuntimeError("LSP client is not connected")
 
@@ -502,7 +559,7 @@ def execute_lsp(arguments: dict, lsp_client: object | None, opened_uris: set[str
         abs_path = abs_path.resolve()
 
     uri = abs_path.as_uri()
-    _ensure_document_open(abs_path, uri, lsp_client, opened_uris)
+    _ensure_document_open(abs_path, uri, lsp_client, document_versions)
 
     position = {
         "line": max(0, line_1 - 1),
@@ -568,11 +625,11 @@ def execute_tool(
     skills_root: Path,
     cwd: Path,
     lsp_client: object | None,
-    opened_uris: set[str],
+    document_versions: dict[str, int],
     allow_fork: bool = True,
 ) -> str:
     if name == "LSP":
-        return execute_lsp(arguments, lsp_client, opened_uris, cwd)
+        return execute_lsp(arguments, lsp_client, document_versions, cwd)
 
     if name == "Skill":
         skill_name = str(arguments.get("name", "")).strip()
@@ -594,7 +651,7 @@ def execute_tool(
                 skills_root=skills_root,
                 cwd=cwd,
                 lsp_client=lsp_client,
-                opened_uris=opened_uris,
+                document_versions=document_versions,
                 allow_fork=False,
             )
             return f"Skill {entry.name} ran in a separate context and returned: {answer}"
@@ -614,11 +671,19 @@ def execute_tool(
     if name == "Write":
         file_path = arguments["file_path"]
         content = arguments["content"]
-        parent = os.path.dirname(file_path)
+        abs_path = Path(file_path)
+        if not abs_path.is_absolute():
+            abs_path = (cwd / abs_path).resolve()
+        else:
+            abs_path = abs_path.resolve()
+
+        parent = abs_path.parent
         if parent:
             os.makedirs(parent, exist_ok=True)
-        with open(file_path, "w", encoding="utf-8") as f:
+        with open(abs_path, "w", encoding="utf-8") as f:
             f.write(content)
+
+        _sync_document_after_write(abs_path, content, lsp_client, document_versions)
         return f"Wrote {len(content)} bytes to {file_path}"
 
     if name == "Bash":
@@ -650,7 +715,7 @@ def run_agent_loop(
     skills_root: Path,
     cwd: Path,
     lsp_client: object | None,
-    opened_uris: set[str],
+    document_versions: dict[str, int],
     allow_fork: bool = True,
 ) -> str:
     """Run the tool-calling loop over `messages` and return the final text."""
@@ -690,7 +755,7 @@ def run_agent_loop(
                     skills_root=skills_root,
                     cwd=cwd,
                     lsp_client=lsp_client,
-                    opened_uris=opened_uris,
+                    document_versions=document_versions,
                     allow_fork=allow_fork,
                 )
             except Exception as exc:
@@ -727,7 +792,7 @@ def main() -> int:
     model = os.environ.get("MODEL_NAME", "anthropic/claude-haiku-4.5")
 
     lsp_client = init_lsp_client()
-    opened_uris: set[str] = set()
+    document_versions: dict[str, int] = {}
     active_tools = list(BASE_TOOLS)
     if lsp_client is not None:
         active_tools.append(LSP_TOOL)
@@ -743,7 +808,8 @@ def main() -> int:
     if lsp_client is not None:
         lsp_note = (
             "LSP tool is available for goToDefinition and findReferences using "
-            "1-based line and character positions."
+            "1-based line and character positions. Use Write to edit files so "
+            "changes are synchronized with the language server."
         )
         if messages and messages[0]["role"] == "system":
             messages[0]["content"] = f"{messages[0]['content']}\n\n{lsp_note}"
@@ -762,7 +828,7 @@ def main() -> int:
             skills_root=skills_root,
             cwd=cwd,
             lsp_client=lsp_client,
-            opened_uris=opened_uris,
+            document_versions=document_versions,
             allow_fork=True,
         )
     except Exception as exc:
