@@ -8,6 +8,14 @@ import subprocess
 import sys
 from openai import OpenAI
 
+try:
+    from app.lsp_client import LSPClient  # type: ignore
+except ImportError:
+    try:
+        from lsp_client import LSPClient  # type: ignore
+    except ImportError:
+        LSPClient = None  # type: ignore
+
 READ_TOOL = {
     "type": "function",
     "function": {
@@ -88,7 +96,42 @@ SKILL_TOOL = {
     },
 }
 
-TOOLS = [READ_TOOL, WRITE_TOOL, BASH_TOOL, SKILL_TOOL]
+LSP_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "LSP",
+        "description": (
+            "Returns the file, line, and character where a symbol is defined. "
+            "Inputs use 1-based line and character positions."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "operation": {
+                    "type": "string",
+                    "enum": ["goToDefinition"],
+                },
+                "filePath": {
+                    "type": "string",
+                    "description": "Absolute path, or a path relative to the agent's current working directory.",
+                },
+                "line": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "1-based line number of the symbol.",
+                },
+                "character": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "1-based character offset in UTF-16 code units (same as character count for ASCII).",
+                },
+            },
+            "required": ["operation", "filePath", "line", "character"],
+        },
+    },
+}
+
+BASE_TOOLS = [READ_TOOL, WRITE_TOOL, BASH_TOOL, SKILL_TOOL]
 
 PLACEHOLDER_RE = re.compile(r"\$ARGUMENTS(?:\[(\d+)\])?|\$(\d+)")
 TOKEN_RE = re.compile(r"\S+")
@@ -319,15 +362,50 @@ def serialize_assistant_message(message) -> dict:
     return entry
 
 
+def init_lsp_client() -> object | None:
+    if LSPClient is None:
+        return None
+    try:
+        client = LSPClient.from_environment()
+    except Exception as exc:
+        print(f"LSP client initialization failed: {exc}", file=sys.stderr)
+        return None
+    if client is not None:
+        sys.stderr.write("LSP client connected\n")
+        sys.stderr.flush()
+    return client
+
+
+def close_lsp_client(lsp_client: object | None) -> None:
+    if lsp_client is None:
+        return
+    for method in ("close", "shutdown", "stop"):
+        fn = getattr(lsp_client, method, None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+            return
+
+
 def execute_tool(
     name: str,
     arguments: dict,
     client: OpenAI,
     model: str,
+    tools: list[dict],
     skills_root: Path,
     cwd: Path,
+    lsp_client: object | None,
     allow_fork: bool = True,
 ) -> str:
+    if name == "LSP":
+        operation = arguments.get("operation")
+        if operation != "goToDefinition":
+            raise ValueError(f"Unsupported LSP operation: {operation}")
+        return "LSP is not implemented yet"
+
     if name == "Skill":
         skill_name = str(arguments.get("name", "")).strip()
         raw_args = str(arguments.get("args") or "")
@@ -344,8 +422,10 @@ def execute_tool(
                 client=client,
                 model=model,
                 messages=sub_messages,
+                tools=tools,
                 skills_root=skills_root,
                 cwd=cwd,
+                lsp_client=lsp_client,
                 allow_fork=False,
             )
             return f"Skill {entry.name} ran in a separate context and returned: {answer}"
@@ -397,8 +477,10 @@ def run_agent_loop(
     client: OpenAI,
     model: str,
     messages: list[dict],
+    tools: list[dict],
     skills_root: Path,
     cwd: Path,
+    lsp_client: object | None,
     allow_fork: bool = True,
 ) -> str:
     """Run the tool-calling loop over `messages` and return the final text."""
@@ -407,7 +489,7 @@ def run_agent_loop(
         response = client.chat.completions.create(
             model=model,
             messages=messages,
-            tools=TOOLS,
+            tools=tools,
         )
 
         if not response.choices:
@@ -434,8 +516,10 @@ def run_agent_loop(
                     params,
                     client=client,
                     model=model,
+                    tools=tools,
                     skills_root=skills_root,
                     cwd=cwd,
+                    lsp_client=lsp_client,
                     allow_fork=allow_fork,
                 )
             except Exception as exc:
@@ -471,6 +555,11 @@ def main() -> int:
     client = OpenAI(**client_kwargs)
     model = os.environ.get("MODEL_NAME", "anthropic/claude-haiku-4.5")
 
+    lsp_client = init_lsp_client()
+    active_tools = list(BASE_TOOLS)
+    if lsp_client is not None:
+        active_tools.append(LSP_TOOL)
+
     cwd = Path.cwd()
     skills_root = cwd / ".claude/skills"
     messages: list[dict] = []
@@ -478,6 +567,16 @@ def main() -> int:
     skills_prompt = build_skills_prompt(load_skills(skills_root))
     if skills_prompt:
         messages.append({"role": "system", "content": skills_prompt})
+
+    if lsp_client is not None:
+        lsp_note = (
+            "LSP tool is available for symbol definition lookups using 1-based "
+            "line and character positions."
+        )
+        if messages and messages[0]["role"] == "system":
+            messages[0]["content"] = f"{messages[0]['content']}\n\n{lsp_note}"
+        else:
+            messages.append({"role": "system", "content": lsp_note})
 
     for user_content in resolve_user_prompts(args.prompt, skills_root, cwd):
         messages.append({"role": "user", "content": user_content})
@@ -487,13 +586,17 @@ def main() -> int:
             client=client,
             model=model,
             messages=messages,
+            tools=active_tools,
             skills_root=skills_root,
             cwd=cwd,
+            lsp_client=lsp_client,
             allow_fork=True,
         )
     except Exception as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    finally:
+        close_lsp_client(lsp_client)
 
     if final_output:
         sys.stdout.write(final_output)
