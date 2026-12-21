@@ -69,6 +69,7 @@ BASH_TOOL = {
 TOOLS = [READ_TOOL, WRITE_TOOL, BASH_TOOL]
 
 PLACEHOLDER_RE = re.compile(r"\$ARGUMENTS(?:\[(\d+)\])?|\$(\d+)")
+TOKEN_RE = re.compile(r"\S+")
 
 
 @dataclass
@@ -182,24 +183,39 @@ def substitute_placeholders(body: str, raw_args: str) -> str:
     return PLACEHOLDER_RE.sub(_replace, body)
 
 
-def resolve_user_prompt(prompt: str, skills_root: Path) -> str:
-    """Resolve /skill_name [args] slash commands and substitute placeholders."""
-    stripped = prompt.lstrip()
-    if not stripped.startswith("/"):
-        return prompt
+def resolve_user_prompts(prompt: str, skills_root: Path) -> list[str]:
+    """Expand stacked leading /skill tokens into separate substituted user bodies."""
+    bodies: list[str] = []
+    pos = 0
+    length = len(prompt)
 
-    parts = stripped[1:].split(None, 1)
-    if not parts:
-        return prompt
+    while True:
+        match = TOKEN_RE.search(prompt, pos)
+        if not match:
+            remainder = ""
+            break
 
-    skill_name = parts[0]
-    remainder = parts[1] if len(parts) > 1 else ""
+        token = match.group(0)
+        if not token.startswith("/") or len(token) == 1:
+            remainder = prompt[match.start() :].strip()
+            break
 
-    body = load_skill_body(skill_name, skills_root)
-    if body is None:
-        return prompt
+        skill_name = token[1:]
+        body = load_skill_body(skill_name, skills_root)
+        if body is None:
+            remainder = prompt[match.start() :].strip()
+            break
 
-    return substitute_placeholders(body, remainder)
+        bodies.append(body)
+        pos = match.end()
+        if pos >= length:
+            remainder = ""
+            break
+
+    if not bodies:
+        return [prompt]
+
+    return [substitute_placeholders(body, remainder) for body in bodies]
 
 
 def execute_tool(name: str, arguments: dict) -> str:
@@ -286,8 +302,8 @@ def main() -> int:
     if skills_prompt:
         messages.append({"role": "system", "content": skills_prompt})
 
-    user_content = resolve_user_prompt(args.prompt, skills_root)
-    messages.append({"role": "user", "content": user_content})
+    for user_content in resolve_user_prompts(args.prompt, skills_root):
+        messages.append({"role": "user", "content": user_content})
 
     max_turns = int(os.environ.get("MAX_AGENT_TURNS", "30"))
     for _ in range(max_turns):
