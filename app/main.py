@@ -103,7 +103,8 @@ LSP_TOOL = {
     "function": {
         "name": "LSP",
         "description": (
-            "Returns the file, line, and character where a symbol is defined. "
+            "Query the language server for symbol definitions (goToDefinition) "
+            "or all references/usages including declarations (findReferences). "
             "Inputs use 1-based line and character positions."
         ),
         "parameters": {
@@ -111,7 +112,7 @@ LSP_TOOL = {
             "properties": {
                 "operation": {
                     "type": "string",
-                    "enum": ["goToDefinition"],
+                    "enum": ["goToDefinition", "findReferences"],
                 },
                 "filePath": {
                     "type": "string",
@@ -418,35 +419,68 @@ def _uri_to_path(uri: str) -> Path:
     return Path(uri)
 
 
-def _extract_location(result) -> tuple[str, int, int] | None:
-    if isinstance(result, dict):
-        if "result" in result and result["result"] is not None:
-            result = result["result"]
-    if isinstance(result, list):
-        if not result:
-            return None
-        loc = result[0]
-    elif isinstance(result, dict):
-        loc = result
-    else:
-        return None
+def _to_relative_path(target_path: Path, cwd: Path) -> str:
+    resolved_target = target_path.resolve()
+    try:
+        return Path(os.path.relpath(resolved_target, cwd.resolve())).as_posix()
+    except ValueError:
+        return resolved_target.as_posix()
 
+
+def _parse_location_item(loc) -> tuple[str, int, int] | None:
     if not isinstance(loc, dict):
         return None
-
     if "uri" in loc and "range" in loc:
         uri = loc["uri"]
-        start = loc["range"]["start"]
+        start = loc["range"].get("start", {})
     elif "targetUri" in loc:
         uri = loc["targetUri"]
         rng = loc.get("targetSelectionRange") or loc.get("targetRange") or {}
         start = rng.get("start", {})
     else:
         return None
+    return uri, int(start.get("line", 0)), int(start.get("character", 0))
 
-    line_0 = int(start.get("line", 0))
-    char_0 = int(start.get("character", 0))
-    return uri, line_0, char_0
+
+def _extract_locations(result) -> list[tuple[str, int, int]]:
+    if isinstance(result, dict) and "result" in result:
+        result = result["result"]
+    if result is None:
+        return []
+    items = result if isinstance(result, list) else [result]
+    locations: list[tuple[str, int, int]] = []
+    for item in items:
+        parsed = _parse_location_item(item)
+        if parsed is not None:
+            locations.append(parsed)
+    return locations
+
+
+def _ensure_document_open(
+    abs_path: Path,
+    uri: str,
+    lsp_client: object,
+    opened_uris: set[str],
+) -> None:
+    if uri in opened_uris:
+        return
+    ext_map = getattr(lsp_client, "extension_to_language", {}) or {}
+    ext = abs_path.suffix.lower()
+    language_id = ext_map.get(ext, "python" if ext == ".py" else ext.lstrip("."))
+    text = abs_path.read_text(encoding="utf-8")
+    did_open_payload = {
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": uri,
+                "languageId": language_id,
+                "version": 1,
+                "text": text,
+            }
+        },
+    }
+    _lsp_call(lsp_client, "notify", did_open_payload)
+    opened_uris.add(uri)
 
 
 def execute_lsp(arguments: dict, lsp_client: object | None, opened_uris: set[str], cwd: Path) -> str:
@@ -454,7 +488,7 @@ def execute_lsp(arguments: dict, lsp_client: object | None, opened_uris: set[str
         raise RuntimeError("LSP client is not connected")
 
     operation = arguments.get("operation")
-    if operation != "goToDefinition":
+    if operation not in ("goToDefinition", "findReferences"):
         raise ValueError(f"Unsupported LSP operation: {operation}")
 
     raw_file_path = str(arguments["filePath"])
@@ -468,49 +502,61 @@ def execute_lsp(arguments: dict, lsp_client: object | None, opened_uris: set[str
         abs_path = abs_path.resolve()
 
     uri = abs_path.as_uri()
-    ext_map = getattr(lsp_client, "extension_to_language", {}) or {}
-    ext = abs_path.suffix.lower()
-    language_id = ext_map.get(ext, "python" if ext == ".py" else ext.lstrip("."))
+    _ensure_document_open(abs_path, uri, lsp_client, opened_uris)
 
-    if uri not in opened_uris:
-        text = abs_path.read_text(encoding="utf-8")
-        did_open_payload = {
-            "method": "textDocument/didOpen",
+    position = {
+        "line": max(0, line_1 - 1),
+        "character": max(0, char_1 - 1),
+    }
+
+    if operation == "goToDefinition":
+        def_payload = {
+            "method": "textDocument/definition",
             "params": {
-                "textDocument": {
-                    "uri": uri,
-                    "languageId": language_id,
-                    "version": 1,
-                    "text": text,
-                }
+                "textDocument": {"uri": uri},
+                "position": position,
             },
         }
-        _lsp_call(lsp_client, "notify", did_open_payload)
-        opened_uris.add(uri)
+        raw_result = _lsp_call(lsp_client, "request", def_payload)
+        locations = _extract_locations(raw_result)
+        if not locations:
+            return "No definition found"
 
-    def_payload = {
-        "method": "textDocument/definition",
+        target_uri, line_0, char_0 = locations[0]
+        rel_path = _to_relative_path(_uri_to_path(target_uri), cwd)
+        return f"Defined in {rel_path}:{line_0 + 1}:{char_0 + 1}"
+
+    ref_payload = {
+        "method": "textDocument/references",
         "params": {
             "textDocument": {"uri": uri},
-            "position": {
-                "line": max(0, line_1 - 1),
-                "character": max(0, char_1 - 1),
-            },
+            "position": position,
+            "context": {"includeDeclaration": True},
         },
     }
-    raw_result = _lsp_call(lsp_client, "request", def_payload)
-    parsed = _extract_location(raw_result)
-    if parsed is None:
-        return "No definition found"
+    raw_result = _lsp_call(lsp_client, "request", ref_payload)
+    locations = _extract_locations(raw_result)
+    if not locations:
+        return "No references found"
 
-    target_uri, line_0, char_0 = parsed
-    target_path = _uri_to_path(target_uri).resolve()
-    try:
-        rel_path = Path(os.path.relpath(target_path, cwd.resolve())).as_posix()
-    except ValueError:
-        rel_path = target_path.as_posix()
+    grouped: dict[str, list[tuple[int, int]]] = {}
+    for target_uri, line_0, char_0 in locations:
+        rel_path = _to_relative_path(_uri_to_path(target_uri), cwd)
+        grouped.setdefault(rel_path, []).append((line_0 + 1, char_0 + 1))
 
-    return f"Defined in {rel_path}:{line_0 + 1}:{char_0 + 1}"
+    total_refs = len(locations)
+    total_files = len(grouped)
+    ref_word = "reference" if total_refs == 1 else "references"
+    file_word = "file" if total_files == 1 else "files"
+
+    lines = [f"Found {total_refs} {ref_word} across {total_files} {file_word}:"]
+    for rel_path, coords in grouped.items():
+        lines.append("")
+        lines.append(f"{rel_path}:")
+        for line_num, char_num in coords:
+            lines.append(f"  Line {line_num}:{char_num}")
+
+    return "\n".join(lines)
 
 
 def execute_tool(
@@ -696,8 +742,8 @@ def main() -> int:
 
     if lsp_client is not None:
         lsp_note = (
-            "LSP tool is available for symbol definition lookups using 1-based "
-            "line and character positions."
+            "LSP tool is available for goToDefinition and findReferences using "
+            "1-based line and character positions."
         )
         if messages and messages[0]["role"] == "system":
             messages[0]["content"] = f"{messages[0]['content']}\n\n{lsp_note}"
