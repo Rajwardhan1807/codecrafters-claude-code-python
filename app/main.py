@@ -1,11 +1,13 @@
 import argparse
 from dataclasses import dataclass
+import inspect
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib.parse import unquote, urlparse
 from openai import OpenAI
 
 try:
@@ -383,10 +385,132 @@ def close_lsp_client(lsp_client: object | None) -> None:
         fn = getattr(lsp_client, method, None)
         if callable(fn):
             try:
-                fn()
+                res = fn()
+                if inspect.isawaitable(res):
+                    import asyncio
+                    asyncio.run(res)
             except Exception:
                 pass
             return
+
+
+def _resolve_maybe_awaitable(value):
+    if inspect.isawaitable(value):
+        import asyncio
+        return asyncio.run(value)
+    return value
+
+
+def _lsp_call(lsp_client: object, action: str, payload: dict):
+    call_fn = getattr(lsp_client, "call", None)
+    if callable(call_fn):
+        return _resolve_maybe_awaitable(call_fn(action, payload))
+    method_fn = getattr(lsp_client, action, None)
+    if callable(method_fn):
+        return _resolve_maybe_awaitable(method_fn(payload))
+    raise RuntimeError(f"LSP client does not support action '{action}'")
+
+
+def _uri_to_path(uri: str) -> Path:
+    parsed = urlparse(uri)
+    if parsed.scheme == "file":
+        return Path(unquote(parsed.path))
+    return Path(uri)
+
+
+def _extract_location(result) -> tuple[str, int, int] | None:
+    if isinstance(result, dict):
+        if "result" in result and result["result"] is not None:
+            result = result["result"]
+    if isinstance(result, list):
+        if not result:
+            return None
+        loc = result[0]
+    elif isinstance(result, dict):
+        loc = result
+    else:
+        return None
+
+    if not isinstance(loc, dict):
+        return None
+
+    if "uri" in loc and "range" in loc:
+        uri = loc["uri"]
+        start = loc["range"]["start"]
+    elif "targetUri" in loc:
+        uri = loc["targetUri"]
+        rng = loc.get("targetSelectionRange") or loc.get("targetRange") or {}
+        start = rng.get("start", {})
+    else:
+        return None
+
+    line_0 = int(start.get("line", 0))
+    char_0 = int(start.get("character", 0))
+    return uri, line_0, char_0
+
+
+def execute_lsp(arguments: dict, lsp_client: object | None, opened_uris: set[str], cwd: Path) -> str:
+    if lsp_client is None:
+        raise RuntimeError("LSP client is not connected")
+
+    operation = arguments.get("operation")
+    if operation != "goToDefinition":
+        raise ValueError(f"Unsupported LSP operation: {operation}")
+
+    raw_file_path = str(arguments["filePath"])
+    line_1 = int(arguments["line"])
+    char_1 = int(arguments["character"])
+
+    abs_path = Path(raw_file_path)
+    if not abs_path.is_absolute():
+        abs_path = (cwd / abs_path).resolve()
+    else:
+        abs_path = abs_path.resolve()
+
+    uri = abs_path.as_uri()
+    ext_map = getattr(lsp_client, "extension_to_language", {}) or {}
+    ext = abs_path.suffix.lower()
+    language_id = ext_map.get(ext, "python" if ext == ".py" else ext.lstrip("."))
+
+    if uri not in opened_uris:
+        text = abs_path.read_text(encoding="utf-8")
+        did_open_payload = {
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": language_id,
+                    "version": 1,
+                    "text": text,
+                }
+            },
+        }
+        _lsp_call(lsp_client, "notify", did_open_payload)
+        opened_uris.add(uri)
+
+    def_payload = {
+        "method": "textDocument/definition",
+        "params": {
+            "textDocument": {"uri": uri},
+            "position": {
+                "line": max(0, line_1 - 1),
+                "character": max(0, char_1 - 1),
+            },
+        },
+    }
+    raw_result = _lsp_call(lsp_client, "request", def_payload)
+    parsed = _extract_location(raw_result)
+    if parsed is None:
+        return "No definition found"
+
+    target_uri, line_0, char_0 = parsed
+    target_path = _uri_to_path(target_uri).resolve()
+    try:
+        rel_path = Path(os.path.relpath(target_path, cwd.resolve())).as_posix()
+    except ValueError:
+        rel_path = target_path.as_posix()
+
+    return f"Defined in {rel_path}:{line_0 + 1}:{char_0 + 1}"
 
 
 def execute_tool(
@@ -398,13 +522,11 @@ def execute_tool(
     skills_root: Path,
     cwd: Path,
     lsp_client: object | None,
+    opened_uris: set[str],
     allow_fork: bool = True,
 ) -> str:
     if name == "LSP":
-        operation = arguments.get("operation")
-        if operation != "goToDefinition":
-            raise ValueError(f"Unsupported LSP operation: {operation}")
-        return "LSP is not implemented yet"
+        return execute_lsp(arguments, lsp_client, opened_uris, cwd)
 
     if name == "Skill":
         skill_name = str(arguments.get("name", "")).strip()
@@ -426,6 +548,7 @@ def execute_tool(
                 skills_root=skills_root,
                 cwd=cwd,
                 lsp_client=lsp_client,
+                opened_uris=opened_uris,
                 allow_fork=False,
             )
             return f"Skill {entry.name} ran in a separate context and returned: {answer}"
@@ -481,6 +604,7 @@ def run_agent_loop(
     skills_root: Path,
     cwd: Path,
     lsp_client: object | None,
+    opened_uris: set[str],
     allow_fork: bool = True,
 ) -> str:
     """Run the tool-calling loop over `messages` and return the final text."""
@@ -520,6 +644,7 @@ def run_agent_loop(
                     skills_root=skills_root,
                     cwd=cwd,
                     lsp_client=lsp_client,
+                    opened_uris=opened_uris,
                     allow_fork=allow_fork,
                 )
             except Exception as exc:
@@ -556,6 +681,7 @@ def main() -> int:
     model = os.environ.get("MODEL_NAME", "anthropic/claude-haiku-4.5")
 
     lsp_client = init_lsp_client()
+    opened_uris: set[str] = set()
     active_tools = list(BASE_TOOLS)
     if lsp_client is not None:
         active_tools.append(LSP_TOOL)
@@ -590,6 +716,7 @@ def main() -> int:
             skills_root=skills_root,
             cwd=cwd,
             lsp_client=lsp_client,
+            opened_uris=opened_uris,
             allow_fork=True,
         )
     except Exception as exc:
