@@ -78,6 +78,13 @@ class SkillMeta:
     description: str
 
 
+@dataclass
+class SkillEntry:
+    name: str
+    folder: Path
+    body: str
+
+
 def _unquote(value: str) -> str:
     value = value.strip()
     if len(value) >= 2 and (
@@ -143,15 +150,17 @@ def build_skills_prompt(skills: list[SkillMeta]) -> str:
     return "\n".join(lines)
 
 
-def load_skill_body(skill_name: str, skills_root: Path) -> str | None:
-    """Load only the invoked skill's body (Level 2 progressive disclosure)."""
+def load_skill_entry(skill_name: str, skills_root: Path) -> SkillEntry | None:
+    """Load the invoked skill's folder and body (Level 2/3 progressive disclosure)."""
     if not skills_root.is_dir():
         return None
 
-    direct_path = skills_root / skill_name / "SKILL.md"
+    direct_dir = skills_root / skill_name
+    direct_path = direct_dir / "SKILL.md"
     if direct_path.is_file():
-        _, body = parse_skill_markdown(direct_path.read_text(encoding="utf-8"))
-        return body
+        meta, body = parse_skill_markdown(direct_path.read_text(encoding="utf-8"))
+        resolved_name = meta.get("name") or skill_name
+        return SkillEntry(name=resolved_name, folder=direct_dir, body=body)
 
     for skill_dir in sorted((p for p in skills_root.iterdir() if p.is_dir()), key=lambda p: p.name):
         skill_md = skill_dir / "SKILL.md"
@@ -159,7 +168,7 @@ def load_skill_body(skill_name: str, skills_root: Path) -> str | None:
             continue
         meta, body = parse_skill_markdown(skill_md.read_text(encoding="utf-8"))
         if meta.get("name") == skill_name:
-            return body
+            return SkillEntry(name=skill_name, folder=skill_dir, body=body)
 
     return None
 
@@ -183,9 +192,18 @@ def substitute_placeholders(body: str, raw_args: str) -> str:
     return PLACEHOLDER_RE.sub(_replace, body)
 
 
-def resolve_user_prompts(prompt: str, skills_root: Path) -> list[str]:
-    """Expand stacked leading /skill tokens into separate substituted user bodies."""
-    bodies: list[str] = []
+def format_skill_location(folder: Path, cwd: Path) -> str:
+    """Return a clean project-relative path when possible."""
+    try:
+        rel = folder.resolve().relative_to(cwd.resolve())
+        return rel.as_posix()
+    except ValueError:
+        return folder.as_posix()
+
+
+def resolve_user_prompts(prompt: str, skills_root: Path, cwd: Path) -> list[str]:
+    """Expand stacked leading /skill tokens into Level 3-aware user messages."""
+    entries: list[SkillEntry] = []
     pos = 0
     length = len(prompt)
 
@@ -201,21 +219,31 @@ def resolve_user_prompts(prompt: str, skills_root: Path) -> list[str]:
             break
 
         skill_name = token[1:]
-        body = load_skill_body(skill_name, skills_root)
-        if body is None:
+        entry = load_skill_entry(skill_name, skills_root)
+        if entry is None:
             remainder = prompt[match.start() :].strip()
             break
 
-        bodies.append(body)
+        entries.append(entry)
         pos = match.end()
         if pos >= length:
             remainder = ""
             break
 
-    if not bodies:
+    if not entries:
         return [prompt]
 
-    return [substitute_placeholders(body, remainder) for body in bodies]
+    messages: list[str] = []
+    for entry in entries:
+        substituted = substitute_placeholders(entry.body, remainder)
+        location = format_skill_location(entry.folder, cwd)
+        header = (
+            f"Skill: {entry.name} (located at {location})\n"
+            "Paths in the instructions below are relative to that folder."
+        )
+        messages.append(f"{header}\n\n{substituted}")
+
+    return messages
 
 
 def execute_tool(name: str, arguments: dict) -> str:
@@ -295,14 +323,15 @@ def main() -> int:
     client = OpenAI(**client_kwargs)
     model = os.environ.get("MODEL_NAME", "anthropic/claude-haiku-4.5")
 
-    skills_root = Path.cwd() / ".claude/skills"
+    cwd = Path.cwd()
+    skills_root = cwd / ".claude/skills"
     messages: list[dict] = []
 
     skills_prompt = build_skills_prompt(load_skills(skills_root))
     if skills_prompt:
         messages.append({"role": "system", "content": skills_prompt})
 
-    for user_content in resolve_user_prompts(args.prompt, skills_root):
+    for user_content in resolve_user_prompts(args.prompt, skills_root, cwd):
         messages.append({"role": "user", "content": user_content})
 
     max_turns = int(os.environ.get("MAX_AGENT_TURNS", "30"))
