@@ -98,6 +98,7 @@ TOKEN_RE = re.compile(r"\S+")
 class SkillMeta:
     name: str
     description: str
+    context: str = ""
 
 
 @dataclass
@@ -105,6 +106,7 @@ class SkillEntry:
     name: str
     folder: Path
     body: str
+    context: str = ""
 
 
 def _unquote(value: str) -> str:
@@ -157,8 +159,9 @@ def load_skills(skills_root: Path) -> list[SkillMeta]:
         meta, _ = parse_skill_markdown(skill_md.read_text(encoding="utf-8"))
         name = meta.get("name") or skill_dir.name
         description = meta.get("description", "")
+        context = meta.get("context", "").strip().lower()
         if name and description:
-            skills.append(SkillMeta(name=name, description=description))
+            skills.append(SkillMeta(name=name, description=description, context=context))
     return skills
 
 
@@ -178,7 +181,7 @@ def build_skills_prompt(skills: list[SkillMeta]) -> str:
 
 
 def load_skill_entry(skill_name: str, skills_root: Path) -> SkillEntry | None:
-    """Load the invoked skill's folder and body (Level 2/3 progressive disclosure)."""
+    """Load the invoked skill's folder, body, and context metadata."""
     if not skills_root.is_dir():
         return None
 
@@ -187,7 +190,8 @@ def load_skill_entry(skill_name: str, skills_root: Path) -> SkillEntry | None:
     if direct_path.is_file():
         meta, body = parse_skill_markdown(direct_path.read_text(encoding="utf-8"))
         resolved_name = meta.get("name") or skill_name
-        return SkillEntry(name=resolved_name, folder=direct_dir, body=body)
+        context = meta.get("context", "").strip().lower()
+        return SkillEntry(name=resolved_name, folder=direct_dir, body=body, context=context)
 
     for skill_dir in sorted((p for p in skills_root.iterdir() if p.is_dir()), key=lambda p: p.name):
         skill_md = skill_dir / "SKILL.md"
@@ -195,7 +199,8 @@ def load_skill_entry(skill_name: str, skills_root: Path) -> SkillEntry | None:
             continue
         meta, body = parse_skill_markdown(skill_md.read_text(encoding="utf-8"))
         if meta.get("name") == skill_name:
-            return SkillEntry(name=skill_name, folder=skill_dir, body=body)
+            context = meta.get("context", "").strip().lower()
+            return SkillEntry(name=skill_name, folder=skill_dir, body=body, context=context)
 
     return None
 
@@ -240,10 +245,11 @@ def format_skill_payload(entry: SkillEntry, raw_args: str, cwd: Path) -> str:
 
 
 def resolve_user_prompts(prompt: str, skills_root: Path, cwd: Path) -> list[str]:
-    """Expand stacked leading /skill tokens into Level 3-aware user messages."""
+    """Expand stacked leading /skill tokens; a forked skill ends stacking."""
     entries: list[SkillEntry] = []
     pos = 0
     length = len(prompt)
+    stopped_on_fork = False
 
     while True:
         match = TOKEN_RE.search(prompt, pos)
@@ -264,6 +270,12 @@ def resolve_user_prompts(prompt: str, skills_root: Path, cwd: Path) -> list[str]
 
         entries.append(entry)
         pos = match.end()
+
+        if entry.context == "fork":
+            remainder = prompt[pos:].strip()
+            stopped_on_fork = True
+            break
+
         if pos >= length:
             remainder = ""
             break
@@ -271,10 +283,51 @@ def resolve_user_prompts(prompt: str, skills_root: Path, cwd: Path) -> list[str]
     if not entries:
         return [prompt]
 
+    if stopped_on_fork:
+        last = entries[-1]
+        substituted = substitute_placeholders(last.body, remainder)
+        messages = [format_skill_payload(entry, "", cwd) for entry in entries[:-1]]
+        location = format_skill_location(last.folder, cwd)
+        header = (
+            f"Skill: {last.name} (located at {location})\n"
+            "Paths in the instructions below are relative to that folder."
+        )
+        messages.append(f"{header}\n\n{substituted}")
+        return messages
+
     return [format_skill_payload(entry, remainder, cwd) for entry in entries]
 
 
-def execute_tool(name: str, arguments: dict, skills_root: Path, cwd: Path) -> str:
+def serialize_assistant_message(message) -> dict:
+    tool_calls = getattr(message, "tool_calls", None) or []
+    entry: dict = {
+        "role": "assistant",
+        "content": message.content if message.content is not None else ("" if tool_calls else None),
+    }
+    if tool_calls:
+        entry["tool_calls"] = [
+            {
+                "id": call.id,
+                "type": "function",
+                "function": {
+                    "name": call.function.name,
+                    "arguments": call.function.arguments or "{}",
+                },
+            }
+            for call in tool_calls
+        ]
+    return entry
+
+
+def execute_tool(
+    name: str,
+    arguments: dict,
+    client: OpenAI,
+    model: str,
+    skills_root: Path,
+    cwd: Path,
+    allow_fork: bool = True,
+) -> str:
     if name == "Skill":
         skill_name = str(arguments.get("name", "")).strip()
         raw_args = str(arguments.get("args") or "")
@@ -283,7 +336,26 @@ def execute_tool(name: str, arguments: dict, skills_root: Path, cwd: Path) -> st
         entry = load_skill_entry(skill_name, skills_root)
         if entry is None:
             raise ValueError(f"Unknown skill: {skill_name}")
-        return format_skill_payload(entry, raw_args, cwd)
+
+        substituted_body = substitute_placeholders(entry.body, raw_args)
+        if allow_fork and entry.context == "fork":
+            sub_messages = [{"role": "user", "content": substituted_body}]
+            answer = run_agent_loop(
+                client=client,
+                model=model,
+                messages=sub_messages,
+                skills_root=skills_root,
+                cwd=cwd,
+                allow_fork=False,
+            )
+            return f"Skill {entry.name} ran in a separate context and returned: {answer}"
+
+        location = format_skill_location(entry.folder, cwd)
+        header = (
+            f"Skill: {entry.name} (located at {location})\n"
+            "Paths in the instructions below are relative to that folder."
+        )
+        return f"{header}\n\n{substituted_body}"
 
     if name == "Read":
         file_path = arguments["file_path"]
@@ -321,25 +393,63 @@ def execute_tool(name: str, arguments: dict, skills_root: Path, cwd: Path) -> st
     raise ValueError(f"Unknown tool: {name}")
 
 
-def serialize_assistant_message(message) -> dict:
-    tool_calls = getattr(message, "tool_calls", None) or []
-    entry: dict = {
-        "role": "assistant",
-        "content": message.content if message.content is not None else ("" if tool_calls else None),
-    }
-    if tool_calls:
-        entry["tool_calls"] = [
-            {
-                "id": call.id,
-                "type": "function",
-                "function": {
-                    "name": call.function.name,
-                    "arguments": call.function.arguments or "{}",
-                },
-            }
-            for call in tool_calls
-        ]
-    return entry
+def run_agent_loop(
+    client: OpenAI,
+    model: str,
+    messages: list[dict],
+    skills_root: Path,
+    cwd: Path,
+    allow_fork: bool = True,
+) -> str:
+    """Run the tool-calling loop over `messages` and return the final text."""
+    max_turns = int(os.environ.get("MAX_AGENT_TURNS", "30"))
+    for _ in range(max_turns):
+        response = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            tools=TOOLS,
+        )
+
+        if not response.choices:
+            return ""
+
+        choice = response.choices[0]
+        message = choice.message
+        tool_calls = getattr(message, "tool_calls", None) or []
+
+        messages.append(serialize_assistant_message(message))
+
+        if not tool_calls:
+            return message.content or ""
+
+        for call in tool_calls:
+            fn_name = call.function.name
+            raw_args = call.function.arguments or "{}"
+            try:
+                params = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                if not isinstance(params, dict):
+                    raise ValueError("Tool arguments must be a JSON object")
+                result = execute_tool(
+                    fn_name,
+                    params,
+                    client=client,
+                    model=model,
+                    skills_root=skills_root,
+                    cwd=cwd,
+                    allow_fork=allow_fork,
+                )
+            except Exception as exc:
+                result = f"Error executing {fn_name}: {exc}"
+
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": result,
+                }
+            )
+
+    raise RuntimeError("Reached max agent turns without final response")
 
 
 def main() -> int:
@@ -372,50 +482,23 @@ def main() -> int:
     for user_content in resolve_user_prompts(args.prompt, skills_root, cwd):
         messages.append({"role": "user", "content": user_content})
 
-    max_turns = int(os.environ.get("MAX_AGENT_TURNS", "30"))
-    for _ in range(max_turns):
-        response = client.chat.completions.create(
+    try:
+        final_output = run_agent_loop(
+            client=client,
             model=model,
             messages=messages,
-            tools=TOOLS,
+            skills_root=skills_root,
+            cwd=cwd,
+            allow_fork=True,
         )
+    except Exception as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
 
-        if not response.choices:
-            return 0
-
-        choice = response.choices[0]
-        message = choice.message
-        tool_calls = getattr(message, "tool_calls", None) or []
-
-        messages.append(serialize_assistant_message(message))
-
-        if not tool_calls:
-            if message.content is not None:
-                sys.stdout.write(message.content)
-                sys.stdout.flush()
-            return 0
-
-        for call in tool_calls:
-            fn_name = call.function.name
-            raw_args = call.function.arguments or "{}"
-            try:
-                params = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                if not isinstance(params, dict):
-                    raise ValueError("Tool arguments must be a JSON object")
-                result = execute_tool(fn_name, params, skills_root, cwd)
-            except Exception as exc:
-                result = f"Error executing {fn_name}: {exc}"
-
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": call.id,
-                    "content": result,
-                }
-            )
-
-    print("Reached max agent turns without final response", file=sys.stderr)
-    return 1
+    if final_output:
+        sys.stdout.write(final_output)
+        sys.stdout.flush()
+    return 0
 
 
 if __name__ == "__main__":
