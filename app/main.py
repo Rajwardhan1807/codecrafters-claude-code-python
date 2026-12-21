@@ -66,7 +66,29 @@ BASH_TOOL = {
     },
 }
 
-TOOLS = [READ_TOOL, WRITE_TOOL, BASH_TOOL]
+SKILL_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "Skill",
+        "description": "Load a skill's instructions into the conversation",
+        "parameters": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "The name of the skill to use",
+                },
+                "args": {
+                    "type": "string",
+                    "description": "Optional arguments for the skill",
+                },
+            },
+        },
+    },
+}
+
+TOOLS = [READ_TOOL, WRITE_TOOL, BASH_TOOL, SKILL_TOOL]
 
 PLACEHOLDER_RE = re.compile(r"\$ARGUMENTS(?:\[(\d+)\])?|\$(\d+)")
 TOKEN_RE = re.compile(r"\S+")
@@ -141,12 +163,17 @@ def load_skills(skills_root: Path) -> list[SkillMeta]:
 
 
 def build_skills_prompt(skills: list[SkillMeta]) -> str:
-    """Format the Level 1 skills advertisement block."""
+    """Format the Level 1 skills advertisement block and Skill tool guidance."""
     if not skills:
         return ""
     lines = ["You have access to the following skills:", ""]
     for s in skills:
         lines.append(f"- {s.name}: {s.description}")
+    lines.append("")
+    lines.append(
+        "If a skill matches the user's request, call the Skill tool with its name "
+        "and follow the instructions it returns."
+    )
     return "\n".join(lines)
 
 
@@ -201,6 +228,17 @@ def format_skill_location(folder: Path, cwd: Path) -> str:
         return folder.as_posix()
 
 
+def format_skill_payload(entry: SkillEntry, raw_args: str, cwd: Path) -> str:
+    """Render a skill body with its folder header and substituted placeholders."""
+    substituted = substitute_placeholders(entry.body, raw_args)
+    location = format_skill_location(entry.folder, cwd)
+    header = (
+        f"Skill: {entry.name} (located at {location})\n"
+        "Paths in the instructions below are relative to that folder."
+    )
+    return f"{header}\n\n{substituted}"
+
+
 def resolve_user_prompts(prompt: str, skills_root: Path, cwd: Path) -> list[str]:
     """Expand stacked leading /skill tokens into Level 3-aware user messages."""
     entries: list[SkillEntry] = []
@@ -233,20 +271,20 @@ def resolve_user_prompts(prompt: str, skills_root: Path, cwd: Path) -> list[str]
     if not entries:
         return [prompt]
 
-    messages: list[str] = []
-    for entry in entries:
-        substituted = substitute_placeholders(entry.body, remainder)
-        location = format_skill_location(entry.folder, cwd)
-        header = (
-            f"Skill: {entry.name} (located at {location})\n"
-            "Paths in the instructions below are relative to that folder."
-        )
-        messages.append(f"{header}\n\n{substituted}")
-
-    return messages
+    return [format_skill_payload(entry, remainder, cwd) for entry in entries]
 
 
-def execute_tool(name: str, arguments: dict) -> str:
+def execute_tool(name: str, arguments: dict, skills_root: Path, cwd: Path) -> str:
+    if name == "Skill":
+        skill_name = str(arguments.get("name", "")).strip()
+        raw_args = str(arguments.get("args") or "")
+        if not skill_name:
+            raise ValueError("Skill name is required")
+        entry = load_skill_entry(skill_name, skills_root)
+        if entry is None:
+            raise ValueError(f"Unknown skill: {skill_name}")
+        return format_skill_payload(entry, raw_args, cwd)
+
     if name == "Read":
         file_path = arguments["file_path"]
         with open(file_path, "r", encoding="utf-8") as f:
@@ -364,7 +402,7 @@ def main() -> int:
                 params = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
                 if not isinstance(params, dict):
                     raise ValueError("Tool arguments must be a JSON object")
-                result = execute_tool(fn_name, params)
+                result = execute_tool(fn_name, params, skills_root, cwd)
             except Exception as exc:
                 result = f"Error executing {fn_name}: {exc}"
 
